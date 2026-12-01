@@ -17,6 +17,7 @@ GET_SMS_MAIL_KEY（邮箱授权码）。
 import asyncio
 import os
 import random
+import re
 import sys
 from pathlib import Path
 
@@ -77,12 +78,12 @@ def _track(distance: float) -> list[float]:
     return track
 
 
-def _slider_locator(page):
+async def _slider_locator(page):
     """按文本特征找滑块弹窗提示元素，无弹窗返回 None。"""
     for hint in SLIDER_HINTS:
         loc = page.get_by_text(hint, exact=False)
         try:
-            if loc.count() and loc.first.is_visible():
+            if await loc.count() and await loc.first.is_visible():
                 return loc
         except Exception:
             continue
@@ -133,10 +134,19 @@ async def _solve_slider(page, hint, send_notice) -> bool:
 
     for _ in range(5):  # 弹窗最多 5s 内消失
         await page.wait_for_timeout(1000)
-        if _slider_locator(page) is None:
+        if await _slider_locator(page) is None:
             return True
     await asyncio.to_thread(captcha_solver.report_error, pic_id)
     return False
+
+
+# 发码成功后按钮进入倒计时，文案如「重新发送（175s）」「60s」「重新获取(59s)」，
+# 括号可能全角或半角，统一按「重新发送/重新获取」或「数字+s」识别
+_COUNTDOWN_RE = re.compile(r"重新(?:发送|获取)|\d+\s*[sS秒]")
+
+
+def _is_countdown(txt: str) -> bool:
+    return bool(_COUNTDOWN_RE.search(txt or ""))
 
 
 async def _wait_code_or_slider(page, btn, send_notice) -> bool:
@@ -150,9 +160,9 @@ async def _wait_code_or_slider(page, btn, send_notice) -> bool:
             txt = (await btn.inner_text()).strip()
         except Exception:
             txt = ""
-        if "重新发送" in txt or "s)" in txt:
+        if _is_countdown(txt):
             return True
-        slider = _slider_locator(page)
+        slider = await _slider_locator(page)
         if slider is not None:
             if slider_tries >= MAX_SLIDER_TRIES:
                 return False
