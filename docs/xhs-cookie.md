@@ -120,6 +120,22 @@ cookie 写入本文件 XHS_COOKIE，后台自动跑 xhs_cookie_check.py 验证�
 
 **退出码**：0=登录成功（cookie 已写回）、1=验证码超时未到、2=异常。
 
+**自动触发（2026-12-15 接入）**：`xhs_playwright.collect_all` 搜索页出现「需要登录」
+时立即停止搜索（拦截类型 `login_required`），自动跑一次本脚本；成功则从 env 文件
+重读新 cookie 重采一轮，失败则在「小红书采集失败」告警里附上失败原因。
+
+- 每天最多自动发一次码：冷却戳 `~/.cache/mom-index/xhs_sms_login_last`（20 小时），
+  执行前先落盘，崩溃或 systemd 失败重启也不会反复发码。需要立即重试时删掉它再手动跑
+- 采集服务不加载 `.bashrc`，进程里没有 `GET_SMS_PHONE` 时以
+  `bash -c 'source ~/.bashrc; exec …'` 调起，读到 GET_SMS_*/CAPTCHA_*
+- 关闭：环境变量 `MOM_INDEX_NO_XHS_RELOGIN=1`
+- 脚本的飞书通知同时打到 stderr，失败原因会出现在 mom-index-collect 的 journal
+- 验证码只认 `【小红书】您的验证码是: NNNNNN`：转发邮箱里也有微信/Google 等验证码，
+  通用的「内容：6 位数字」在时间窗内可能取错
+
+此前（2026-12-09～14）该脚本没有任何自动调用方，cookie 失效后连续 6 天采集 0 条，
+只靠人工手动跑恢复。
+
 踩坑速查（2026-08-05 实测）：
 
 - **协议未勾选时点「获取验证码」静默失败**：无报错、无网络请求、按钮无变化。

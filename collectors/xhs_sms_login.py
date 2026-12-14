@@ -10,7 +10,8 @@ xhs_sms_login.py — 小红书短信验证码自动登录（替代手动扫码�
 GET_SMS_PHONE（手机号，转发软件已配置）、GET_SMS_MAIL（邮箱账号）、
 GET_SMS_MAIL_KEY（邮箱授权码）。
 
-触发方式：手动运行（python3 collectors/xhs_sms_login.py）或 feishu-bot 调用。
+触发方式：xhs_playwright.collect_all 检测到登录态失效时自动调用（每天最多一次），
+或手动运行（python3 collectors/xhs_sms_login.py）。
 退出码：0=登录成功（cookie 已写回）、1=验证码超时未到、2=异常
 """
 
@@ -41,11 +42,25 @@ SLIDER_HINTS = ("向右滑动", "拖动滑块", "滑块填充")  # 滑块弹窗�
 MAX_SLIDER_TRIES = 2
 
 
+# 只认【小红书】验证码短信：转发邮箱里也有微信/Google 等验证码，
+# 通用的「内容：6位数字」在时间窗内可能误取别家验证码
+XHS_CODE_PATTERN = r"【小红书】您的验证码是[:：]\s*(\d{6})"
+
+
 def _load_notify():
-    """延迟导入 notify_feishu（独立执行时需把 scripts 目录加进 path）。"""
+    """延迟导入 notify_feishu（独立执行时需把 scripts 目录加进 path）。
+
+    返回的函数同时把通知原文打到 stderr：被采集流程调用时，失败原因
+    能进 journal，而不只在飞书里。
+    """
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
     from notify_feishu import send_notice
-    return send_notice
+
+    def _notice(markdown: str, summary: str = "") -> bool:
+        print("[xhs_sms_login] " + markdown.replace("**", "").replace("\n", " "),
+              file=sys.stderr)
+        return send_notice(markdown, summary=summary)
+    return _notice
 
 
 def _cookies_to_header(ctx_cookies: list) -> str:
@@ -258,7 +273,8 @@ async def _sms_login() -> int:
 
             # 轮询邮箱收验证码
             code = await asyncio.to_thread(
-                wait_for_code, timeout=CODE_TIMEOUT, interval=8)
+                wait_for_code, pattern=XHS_CODE_PATTERN,
+                timeout=CODE_TIMEOUT, interval=8)
             if not code:
                 send_notice(
                     f"**⏳ 小红书短信登录超时**\n{CODE_TIMEOUT}s 内邮箱未收到验证码，"

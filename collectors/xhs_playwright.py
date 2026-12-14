@@ -11,7 +11,9 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List
@@ -247,7 +249,9 @@ async def search_keyword(page, keyword: str, limit: int = 8) -> List[Dict]:
             print(f"    ⛔ XHS {block} 拦截: {keyword}")
             raise XhsBlocked(block)
         elif "登录" in html and "手机号" in html:
+            # 登录态失效：后续关键词必然同样失败，立即停止并交给自动重登
             print(f"    ⚠️ XHS 需要登录: {keyword}")
+            raise XhsBlocked("login_required")
         else:
             print(f"    ⚠️ 未捕获到搜索响应: {keyword}")
 
@@ -265,16 +269,61 @@ async def search_keyword(page, keyword: str, limit: int = 8) -> List[Dict]:
     return posts[:limit]
 
 
-def collect_all() -> Dict[str, List[Dict]]:
-    """采集所有板块 — 单个浏览器实例复用登录态，搜索间加人类延迟。"""
-    if os.environ.get("MOM_INDEX_NO_XHS"):
-        print("  ⚠️ MOM_INDEX_NO_XHS 已设置，跳过小红书")
-        return {}
-    cookie = get_cookie()
-    if not cookie:
-        print("  ⚠️ 未配置 XHS_COOKIE，跳过小红书（见 docs/xhs-cookie.md）")
-        return {}
+# 登录态失效时自动短信重登（xhs_sms_login：发码 → 短信转发邮箱 → 回填）
+SMS_LOGIN_SCRIPT = Path(__file__).resolve().parent / "xhs_sms_login.py"
+RELOGIN_STAMP = Path("~/.cache/mom-index/xhs_sms_login_last").expanduser()
+RELOGIN_COOLDOWN = 20 * 3600  # 每天最多自动发一次码，避免触发小红书短信限频
+RELOGIN_TIMEOUT = 420         # 短信登录自身上限约 5 分钟，留余量
+_RELOGIN_RC_HINT = {
+    1: "已发码但邮箱未收到验证码（检查手机短信转发/小红书是否真正下发短信）",
+    2: "登录流程异常（详见飞书「小红书短信登录」通知）",
+}
 
+_BLOCK_HINT = {
+    "rate_limit": "搜索被限流，请停止探测等待冷却（至少 10 分钟）后重试",
+    "slider": "触发滑块验证，需人工处理或实现自动拖拽后重试",
+    "scan_qr": "触发扫码验证，需真人扫码确认后重试",
+    "risk_limit": "账号安全限制，建议更换 Cookie 后重试",
+    "login_required": "登录态失效（Cookie 已过期）",
+}
+
+
+def _auto_relogin() -> tuple:
+    """登录态失效时跑一次短信登录。返回 (退出码，未执行为 None；说明)。
+
+    冷却戳在执行前落盘：即使中途崩溃或 systemd 失败重启，也不会反复发码。
+    """
+    if os.environ.get("MOM_INDEX_NO_XHS_RELOGIN"):
+        return None, "已禁用（MOM_INDEX_NO_XHS_RELOGIN）"
+    now = time.time()
+    try:
+        last = float(RELOGIN_STAMP.read_text().strip())
+    except (OSError, ValueError):
+        last = 0.0
+    if now - last < RELOGIN_COOLDOWN:
+        when = datetime.fromtimestamp(last).strftime("%m-%d %H:%M")
+        return None, f"跳过：{when} 已自动尝试过，{RELOGIN_COOLDOWN // 3600} 小时内不重复发码"
+    RELOGIN_STAMP.parent.mkdir(parents=True, exist_ok=True)
+    RELOGIN_STAMP.write_text(str(now))
+
+    cmd = [sys.executable, str(SMS_LOGIN_SCRIPT)]
+    if not os.environ.get("GET_SMS_PHONE"):
+        # systemd 服务不加载 .bashrc，短信登录所需 GET_SMS_*/CAPTCHA_* 只在那里
+        cmd = ["bash", "-c", 'source ~/.bashrc >/dev/null 2>&1; exec "$@"', "_", *cmd]
+    print("  📱 小红书登录态失效，自动触发短信验证码登录...")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=RELOGIN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return -1, f"短信登录超时（>{RELOGIN_TIMEOUT}s）"
+    for line in (r.stderr or "").strip().splitlines()[-5:]:
+        print(f"    {line}")
+    if r.returncode == 0:
+        return 0, "短信自动登录成功"
+    return r.returncode, _RELOGIN_RC_HINT.get(r.returncode, f"短信登录退出码 {r.returncode}")
+
+
+def _collect(cookie: str):
+    """用给定 cookie 采集全部板块，返回 (result, blocked_kind)。"""
     from playwright.async_api import async_playwright
 
     async def _new_context(browser):
@@ -303,7 +352,6 @@ def collect_all() -> Dict[str, List[Dict]]:
                 ctx = await _new_context(browser)
                 await ctx.add_cookies(parse_cookies(cookie))
 
-                blocked_kind = None
                 for sector_key, keywords in SEARCH_KEYWORDS.items():
                     all_notes: List[Dict] = []
                     for kw in keywords:
@@ -343,15 +391,40 @@ def collect_all() -> Dict[str, List[Dict]]:
             finally:
                 await browser.close()
 
-    result, blocked_kind = asyncio.run(_run())
+    return asyncio.run(_run())
+
+
+def collect_all() -> Dict[str, List[Dict]]:
+    """采集所有板块 — 单个浏览器实例复用登录态，搜索间加人类延迟。
+
+    登录态失效时自动短信重登一次（每天最多一次），成功后用新 cookie 重采。
+    """
+    if os.environ.get("MOM_INDEX_NO_XHS"):
+        print("  ⚠️ MOM_INDEX_NO_XHS 已设置，跳过小红书")
+        return {}
+    cookie = get_cookie()
+    if not cookie:
+        print("  ⚠️ 未配置 XHS_COOKIE，跳过小红书（见 docs/xhs-cookie.md）")
+        return {}
+
+    result, blocked_kind = _collect(cookie)
+    relogin_note = ""
+    if blocked_kind == "login_required":
+        rc, relogin_note = _auto_relogin()
+        print(f"  [小红书] 自动短信登录：{relogin_note}")
+        if rc == 0:
+            # 新 cookie 已写回 env 文件，进程环境里的旧值作废
+            new_cookie = get_cookie(from_file=True)
+            if new_cookie and new_cookie != cookie:
+                result, blocked_kind = _collect(new_cookie)
+            else:
+                relogin_note += "，但 env 中未读到新 cookie"
+
     if sum(len(v) for v in result.values()) == 0:
         # 有 cookie 但全板块 0 条：风控/失效/页面结构变更，告警到飞书
-        hint = {
-            "rate_limit": "搜索被限流，请停止探测等待冷却（至少 10 分钟）后重试",
-            "slider": "触发滑块验证，需人工处理或实现自动拖拽后重试",
-            "scan_qr": "触发扫码验证，需真人扫码确认后重试",
-            "risk_limit": "账号安全限制，建议更换 Cookie 后重试",
-        }.get(blocked_kind, "Cookie 失效 / 页面结构变更 / 其他拦截")
+        hint = _BLOCK_HINT.get(blocked_kind, "Cookie 失效 / 页面结构变更 / 其他拦截")
+        if relogin_note:
+            hint += f"\n自动短信登录：{relogin_note}"
         try:
             sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
             from notify_feishu import send_notice

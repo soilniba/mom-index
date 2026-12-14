@@ -31,9 +31,13 @@ def _notify(reason: str) -> None:
         pass
 
 
-def get_cookie() -> str:
-    """优先环境变量，其次 source env 文件。"""
-    cookie = os.environ.get(VAR_NAME, "")
+def get_cookie(from_file: bool = False) -> str:
+    """优先环境变量，其次 source env 文件。
+
+    from_file=True 跳过环境变量直接读 env 文件：重新登录刚写回文件后，
+    进程环境里的旧值已过期，必须以文件为准。
+    """
+    cookie = "" if from_file else os.environ.get(VAR_NAME, "")
     if cookie:
         return cookie
     r = subprocess.run(
